@@ -81,7 +81,16 @@ export interface BiliClientContract {
   checkCommentPublication?(input: CommentCheckInput, platformId: string, options: CallOptions): Promise<CommentPublication>;
   dispose(): void | Promise<void>;
 }
-export interface SurfService { status(): unknown; settings(): { timeoutMs: number; concurrency: number; hasProxy: boolean }; search(input: { sessionId: string; query: string; limit?: number }, options?: { signal?: AbortSignal }): Promise<unknown> }
+/** Consumer copy of surf's public address policy. No URLs, credentials or request bodies cross this boundary. */
+export interface SurfAddress { address: string; family: number }
+export interface SurfAddressSelection { hostname: string; addresses: SurfAddress[] }
+export interface SurfService {
+  status(): unknown;
+  settings(): { timeoutMs: number; concurrency: number; hasProxy: boolean };
+  search(input: { sessionId: string; query: string; limit?: number }, options?: { signal?: AbortSignal }): Promise<unknown>;
+  /** Older parents omit this method; RPC may turn its synchronous result into a promise. */
+  selectAddress?(input: SurfAddressSelection): SurfAddress | null | Promise<SurfAddress | null>;
+}
 /** Consumer copy of QQ's public VIDEO-SHARING.md contract (QQ 0.19.0+). No provider implementation import. */
 export interface QQVideoShareKey { userId: string; actionId: string; sessionId: string }
 export interface QQVideoShareInput extends QQVideoShareKey {

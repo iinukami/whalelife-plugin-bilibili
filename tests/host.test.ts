@@ -5,18 +5,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { CURRENT_HOST, HISTORY_HOST, MINIMUM_HOST, RAW_TITLE, RAW_DESCRIPTION, RAW_COMMENT, RAW_SUBTITLE, RAW_AUDIO, RAW_DANMAKU,
+import { CURRENT_HOST, HOST_20261214, HISTORY_HOST, MINIMUM_HOST, RAW_TITLE, RAW_DESCRIPTION, RAW_COMMENT, RAW_SUBTITLE, RAW_AUDIO, RAW_DANMAKU,
   RAW_NOTIFICATION_REPLY, RAW_NOTIFICATION_LIKE, RAW_THREAD_ROOT, RAW_THREAD_REPLY, PRIVATE_NOTIFICATION_CURSOR,
-  PRIVATE_QUERY, ERROR_SECRET, PRIVATE_MEDIA_REF, SYNTHETIC_COOKIE, VIDEO_ID, VIDEO_URL, hostFixture, installVision, until, diskText } from './host-fixture.ts';
+  PRIVATE_QUERY, ERROR_SECRET, PRIVATE_MEDIA_REF, SYNTHETIC_COOKIE, VIDEO_ID, VIDEO_URL, hostFixture, installVision, installAddressPolicyFixture, until, diskText } from './host-fixture.ts';
 
 const deadline = { timeout: 40000 };
 const prefix = '/plugins/surf/bilibili';
 const callSpec = (name: string, args: unknown = {}) => ({ id: 'synthetic-' + name, name, arguments: JSON.stringify(args) });
 const readTools = ['bilibili_browse', 'bilibili_search', 'bilibili_open', 'bilibili_comments', 'bilibili_subtitles', 'bilibili_notifications', 'bilibili_replies', 'bilibili_danmaku'];
 
-for (const baseline of [CURRENT_HOST, MINIMUM_HOST]) {
+for (const baseline of [CURRENT_HOST, HOST_20261214, MINIMUM_HOST]) {
   test(`isolated host ${baseline}: dependency, settings authentication and explicit compatibility`, deadline, async t => {
-    const f = await hostFixture(t, baseline), current = baseline === CURRENT_HOST;
+    const f = await hostFixture(t, baseline), current = baseline !== MINIMUM_HOST;
     const parent = f.app.runtime.records.get('surf'), child = f.app.runtime.records.get('surf/bilibili');
     assert.notEqual(parent.execution.pid, child.execution.pid);
     assert.equal(child.manifest.depends.includes('surf'), true);
@@ -58,6 +58,30 @@ for (const baseline of [CURRENT_HOST, MINIMUM_HOST]) {
     await f.assertPrivate();
   });
 }
+
+test('recommended browsing uses the parent address policy across isolated processes without sharing credentials', deadline, async t => {
+  const f = await hostFixture(t, HOST_20261214);
+  await installAddressPolicyFixture(f);
+  const parent = f.app.runtime.records.get('surf').local.get('surf'), network = f.service('bilibili-network-fixture');
+  assert.notEqual(f.app.runtime.records.get('surf').execution.pid, f.app.runtime.records.get('surf/bilibili').execution.pid);
+  const result = await f.call('bilibili_browse', { source: 'recommended' });
+  assert.equal(result.result.status, 'ok'); assert.equal(result.result.data.items[0].title, RAW_TITLE);
+  const evidence = { hostname: 'api.bilibili.com', addresses: [{ address: '198.18.0.4', family: 4 }, { address: '198.18.0.5', family: 4 }] };
+  assert.deepEqual((await parent.policyStats()).decisions, [evidence], 'the parent receives only the hostname and DNS answers');
+  const allowed = await network.stats();
+  assert.deepEqual(allowed.dns, ['api.bilibili.com']); assert.equal(allowed.calls.length, 1);
+  assert.equal(allowed.calls[0].address, '198.18.0.5'); assert.equal(allowed.calls[0].family, 4);
+  assert.equal(allowed.calls[0].servername, 'api.bilibili.com'); assert.equal(allowed.calls[0].cookie, SYNTHETIC_COOKIE);
+  assert.equal(new URL(allowed.calls[0].url).pathname, '/x/web-interface/wbi/index/top/feed/rcmd');
+  assert.ok(new URL(allowed.calls[0].url).search, 'the real request query stays inside the consumer');
+  await parent.setAllowed(false);
+  const blocked = await f.call('bilibili_browse', { source: 'recommended', page: 2 });
+  assert.equal(blocked.result.error.code, 'unsafe_url');
+  assert.deepEqual((await parent.policyStats()).decisions, [evidence, evidence]);
+  const denied = await network.stats();
+  assert.deepEqual(denied.dns, ['api.bilibili.com', 'api.bilibili.com']); assert.equal(denied.calls.length, 1, 'a refused decision cannot dispatch or retry');
+  assert.equal(f.requests.length, 0); await f.assertPrivate();
+});
 
 test('danmaku and renewal remain available while removed coin actions cannot cross the host boundary', deadline, async t => {
   const f = await hostFixture(t), fixture = f.service('bilibili-test-fixture');

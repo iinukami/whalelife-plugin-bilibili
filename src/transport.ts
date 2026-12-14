@@ -9,6 +9,7 @@ import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import type { IncomingMessage, ClientRequest } from 'node:http';
 import ipaddr from 'ipaddr.js';
 import { BiliError } from './errors.ts';
+import type { SurfAddress, SurfService } from './types.ts';
 
 export interface TransportOptions {
   method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string;
@@ -22,6 +23,7 @@ export interface TransportResponse { status: number; headers: Record<string, str
 export interface Transport { request(url: string, options: TransportOptions): Promise<TransportResponse>; dispose(): void | Promise<void> }
 export interface TransportDependencies {
   lookup?: (host: string) => Promise<{ address: string; family: number }[]>;
+  selectAddress?: SurfService['selectAddress'];
   request?: (url: URL, options: Record<string, unknown>, callback: (response: IncomingMessage) => void) => ClientRequest;
 }
 export class TransportError extends BiliError {
@@ -59,6 +61,14 @@ export function createTransport(dependencies: TransportDependencies = {}): Trans
       const signal = AbortSignal.any([lifetime.signal, deadline.signal, ...(options.signal ? [options.signal] : [])]);
       const reason = () => lifetime.signal.aborted ? 'stopped' : options.signal?.aborted ? 'cancelled' : deadline.signal.aborted ? 'timeout' : 'network_error';
       const abortError = () => new TransportError(reason(), submitted);
+      const waitFor = <T>(work: () => T | Promise<T>): Promise<T> => new Promise((accept, reject) => {
+        const cancel = () => { cleanup(); reject(abortError()); };
+        const cleanup = () => signal.removeEventListener('abort', cancel);
+        signal.addEventListener('abort', cancel, { once: true });
+        if (signal.aborted) return cancel();
+        Promise.resolve().then(() => { if (signal.aborted) throw abortError(); return work(); })
+          .then(value => { cleanup(); accept(value); }, error => { cleanup(); reject(error); });
+      });
       try {
         if (!Number.isInteger(options.maxBytes) || options.maxBytes < 1 || options.maxBytes > 64 * 1024 * 1024
           || !Number.isInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 240000) throw new BiliError('invalid_input');
@@ -103,17 +113,28 @@ export function createTransport(dependencies: TransportDependencies = {}): Trans
         timer = setTimeout(() => deadline.abort(), options.timeoutMs); timer.unref();
         for (let redirects = 0; ; redirects++) {
           const hostname = url.hostname.replace(/^\[|\]$/g, '');
-          const addresses = await new Promise<{ address: string; family: number }[]>((accept, reject) => {
-            const cancel = () => { cleanup(); reject(abortError()); };
-            const cleanup = () => signal.removeEventListener('abort', cancel);
-            signal.addEventListener('abort', cancel, { once: true });
-            if (signal.aborted) return cancel();
-            Promise.resolve().then(() => isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : resolve(hostname))
-              .then(value => { cleanup(); accept(value); }, error => { cleanup(); reject(error); });
-          });
+          const resolved = await waitFor(() => isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : resolve(hostname));
           if (signal.aborted) throw abortError();
-          if (!addresses.length || addresses.some(item => ![4, 6].includes(item.family) || !publicAddress(item.address))) throw new BiliError('unsafe_url');
-          const address = addresses[0];
+          if (!Array.isArray(resolved) || !resolved.length || resolved.some(item => !item || typeof item.address !== 'string'
+            || ![4, 6].includes(item.family) || isIP(item.address) !== item.family)) throw new BiliError('unsafe_url');
+          // Keep a private snapshot: a same-process provider must not be able to change the DNS evidence.
+          const addresses = resolved.map(({ address, family }) => ({ address, family }));
+          let address: SurfAddress;
+          if (dependencies.selectAddress === undefined) {
+            if (addresses.some(item => !publicAddress(item.address))) throw new BiliError('unsafe_url');
+            address = addresses[0];
+          } else {
+            const selected = await waitFor(() => {
+              if (typeof dependencies.selectAddress !== 'function') throw new BiliError('unsafe_url');
+              return dependencies.selectAddress({ hostname, addresses: addresses.map(item => ({ ...item })) });
+            });
+            if (signal.aborted) throw abortError();
+            if (!selected || typeof selected !== 'object' || Array.isArray(selected)
+              || Object.keys(selected).length !== 2 || !Object.hasOwn(selected, 'address') || !Object.hasOwn(selected, 'family')) throw new BiliError('unsafe_url');
+            const match = addresses.find(item => item.address === selected.address && item.family === selected.family);
+            if (!match) throw new BiliError('unsafe_url');
+            address = { ...match };
+          }
           const response = await new Promise<TransportResponse>((accept, reject) => {
             let request: ClientRequest | undefined, incoming: IncomingMessage | undefined;
             let settled = false, decoder: ReturnType<typeof createGunzip> | undefined;

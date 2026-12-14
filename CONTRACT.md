@@ -1,6 +1,6 @@
 # B 站子插件契约
 
-插件 0.2.8，manifest ID `bilibili`，运行 ID `surf/bilibili`。必需依赖 `surf`，可选依赖 `vision`、`qq`；不导入提供者实现、不读取提供者私有文件。公开 `bilibili.status()` 只返回能力、开关和忙碌状态，不提供凭据。
+插件 0.2.11，manifest ID `bilibili`，运行 ID `surf/bilibili`。必需依赖 `surf`，可选依赖 `vision`、`qq`；不导入提供者实现、不读取提供者私有文件。公开 `bilibili.status()` 只返回能力、开关和忙碌状态，不提供凭据。
 
 模型工具以可信 `ToolSession.id` 固定本轮会话。模型自报 sessionId 无效，不能读取另一会话的引用。除了无外部资料的 `bilibili_status`，所有浏览和互动都是临时工具；观看是临时多模态工具。
 
@@ -61,13 +61,17 @@ QQ返回状态投影为sent/not_sent/uncertain/not_found，只有sent且具有�
 
 历史写入使用独立持久记录和既有动作队列，先落pending再请求；同operationId改变内容拒绝，相同动作指纹防重，重启pending按uncertain处理。`accepted`仅表示接口接受；`verified`表示本次提交且历史回读位置不低于采样位置；`already_recorded`表示已有位置足够、没有提交；`rejected`是确定拒绝；`uncertain`不自动重发。只在submitted且verified后通过公开记忆接口写固定经历，补记失败不重发。近期历史查询限30条，缺席不证明没有旧记录；已知更高位置不回退，但不承诺发现更早历史或跨设备并发。POST只含aid/cid/progress/csrf，不发送观看心跳、播放时长或完成标记，不保证播放量。
 
-设置路径均位于 `/plugins/surf/bilibili/`，继承宿主鉴权与来源检查。GET settings/config/state/folders/owner，POST config/login/start/login/poll/login/import/login/logout/owner。配置与账号修改采用各自 revision，拒绝过期编辑；二维码只由本地编码器生成，登录密钥不返回状态。Cookie不随重定向传播到CDN。网络请求仅HTTPS、公网DNS校验并固定连接地址，压缩前后限量、限时、可取消，无自动业务重试。
+设置路径均位于 `/plugins/surf/bilibili/`，继承宿主鉴权与来源检查。GET settings/config/state/folders/owner，POST config/login/start/login/poll/login/import/login/logout/owner。配置与账号修改采用各自 revision，拒绝过期编辑；二维码只由本地编码器生成，登录密钥不返回状态。Cookie不随重定向传播到CDN。网络请求限 HTTPS，逐跳校验 DNS 并固定连接地址，压缩前后限量、限时、可取消，无自动业务重试。
+
+0.2.11 起，平台传输层通过 `ctx.get('surf')` 使用父插件 0.1.2 新增的 `selectAddress({hostname,addresses})`。每次跳转仅传主机名和 DNS 地址列表，选定地址须来自该次解析。完整地址、凭据、平台操作和请求体留在本插件。仅当旧父插件缺少该方法时采用本地严格校验。父服务拒绝、异常或返回无效结果时终止请求，不降级或自动重试。
+
+默认校验只接受公网地址。父插件启用 `fakeIpCompatibility` 并重载后，域名解析额外接受 `198.18.0.0/15` 和 `2001:2::/48`，直接填写虚拟 IP 仍拒绝。连接保留原主机名及 TLS 身份校验。平台继续直接请求，不读取父插件的代理凭据。
 
 搜索采用 `/x/web-interface/wbi/search/type`。已有 Cookie 中的 `buvid3` 优先；缺少时从固定的 `/x/web-frontend/getbuvid` 读取服务器下发值。导航接口 `/x/web-interface/nav` 提供 WBI 键，匿名 `code:-101` 且带有效键仍可用于公开搜索，不当作登录成功。准备状态按当前完整登录 Cookie 隔离，只保留在客户端内存；签名键缓存5分钟，并发准备合并，各阶段检查取消、停止和当前账号代际；切换账号或注销后不再发出后续旧凭据请求。换凭据后的调用不复用旧身份的站点 Cookie。搜索返回 `v_voucher` 明确视为 `access_blocked`，不交出验证令牌、不自动重试或刷新设备值；本地账号文件不变。
 
-MP4 下载前先校验主地址；若不通过，只检查同一播放响应中前8个备用地址，选择首个通过相同校验的候选。所有候选仍受标准 HTTPS 端口、公网 DNS 和下载限额约束；开始下载后失败不会自动换地址重试，CDN 请求不附带账号 Cookie。
+MP4 下载前先校验主地址；若不通过，只检查同一播放响应中前8个备用地址，选择首个通过相同校验的候选。所有候选仍受标准 HTTPS 端口、上述 DNS 校验和下载限额约束；开始下载后失败不会自动换地址重试，CDN 请求不附带账号 Cookie。
 
-0.2.4 起，仅视频下载首个请求携带 `Range: bytes=0-` 和 `Accept-Encoding: identity`，图片下载保持原有协议。传输层只允许GET使用这一固定Range值，拒绝重复Range字段和压缩的范围响应；仍逐跳校验HTTPS、公网DNS及下载限额。200必须不含Content-Range；206必须有单一`bytes 0-(N-1)/N`，N为正安全整数且不超过下载上限，实际正文长度必须为N，Content-Length若存在也须匹配。未知总长度、非零起点、截断、多范围和压缩响应均拒绝；保留播放接口声明大小及MP4 ftyp校验，不增加分片拼接。视频下载的HTTP567映射为`media_download_rejected`，固定说明指出视频下载阶段及567，不推断账号风控；安全日志仍保留原HTTP状态，不保存签名URL、Cookie或响应正文。
+0.2.4 起，仅视频下载首个请求携带 `Range: bytes=0-` 和 `Accept-Encoding: identity`，图片下载保持原有协议。传输层只允许GET使用这一固定Range值，拒绝重复Range字段和压缩的范围响应；仍逐跳校验 HTTPS、DNS 结果及下载限额。200必须不含Content-Range；206必须有单一`bytes 0-(N-1)/N`，N为正安全整数且不超过下载上限，实际正文长度必须为N，Content-Length若存在也须匹配。未知总长度、非零起点、截断、多范围和压缩响应均拒绝；保留播放接口声明大小及MP4 ftyp校验，不增加分片拼接。视频下载的HTTP567映射为`media_download_rejected`，固定说明指出视频下载阶段及567，不推断账号风控；安全日志仍保留原HTTP状态，不保存签名URL、Cookie或响应正文。
 
 0.2.8 起，字幕只走 `/x/player/wbi/v2`：共享按Cookie隔离的WBI准备，必要时补取buvid3和签名键（0.2.9已登录账号的设备标识另行持久化）；有效键最多缓存5分钟，平台失败不回退旧字幕接口、不自动重试。API和CDN均使用可信BV构造的视频页Referer，CDN不带Cookie。完整授权URL不删改参数；仅已发现且同Cookie的URL可下载，本地来源上下文仅允许在60秒内使用，这是本地使用限制，不表示平台授权恰好有效60秒。未知地址拒绝；换账号或本地上下文过期报reference_unavailable。视频详情核对输入BV/aid；有轨道的签名响应必须回显匹配的bvid/cid，空结果若有身份字段也必须匹配；异常字幕容器明确报malformed_response。归属字段匹配仍不能独立证明字幕内容正确，不能据此宣称已理解视频。
 

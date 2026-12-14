@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { temporaryDirectory, root } from './temporary-directory.ts';
 
 export const CURRENT_HOST = '38af5e72e466dd6da7f390e445cd1e6cc2f02a69';
+export const HOST_20261214 = '5e15be20b6a96e4fa78020ba06375053125a4c40';
 export const DIAGNOSTICS_HOST = '355af1a0ca0330ee4f826efd73cbc396e997dda8';
 export const HISTORY_HOST = '9b2cdb7e3e40be2afca931ea7f82e49770b98285';
 export const MINIMUM_HOST = 'refs/tags/213b52b';
@@ -62,10 +63,11 @@ export async function hostFixture(t: TestContext, baseline = CURRENT_HOST) {
   const revision = spawnSync('git', [...gitArgs, 'rev-parse', '--verify', baseline + '^{commit}'],
     { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   assert.equal(revision.status, 0, revision.stderr || revision.error?.message);
-  assert.ok([MINIMUM_HOST, CURRENT_HOST, DIAGNOSTICS_HOST, HISTORY_HOST].includes(baseline), 'use an explicitly frozen host baseline');
+  assert.ok([MINIMUM_HOST, CURRENT_HOST, HOST_20261214, DIAGNOSTICS_HOST, HISTORY_HOST].includes(baseline), 'use an explicitly frozen host baseline');
   assert.equal(revision.stdout.trim(), baseline === MINIMUM_HOST ? MINIMUM_HOST_COMMIT : baseline,
     'a frozen host baseline must not silently move');
-  const archived = spawnSync('git', [...gitArgs, 'archive', '--format=tar', '--output=' + archive, revision.stdout.trim(), 'core', 'package.json'],
+  const archived = spawnSync('git', [...gitArgs, 'archive', '--format=tar', '--output=' + archive, revision.stdout.trim(), 'core', 'package.json',
+    ...(baseline === HOST_20261214 ? ['market'] : [])],
     { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   assert.equal(archived.status, 0, archived.stderr || archived.error?.message);
   const tar = spawnSync('tar', ['-xf', archive, '-C', source], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
@@ -75,7 +77,7 @@ export async function hostFixture(t: TestContext, baseline = CURRENT_HOST) {
   await mkdir(join(run, 'config'), { recursive: true });
   await mkdir(join(run, 'plugins'), { recursive: true });
   await writeFile(join(run, 'config/config.json'), JSON.stringify({
-    log: { level: 'info' }, web: { port: 0 },
+    log: { level: 'info' }, web: { port: 0, open_browser_on_start: false },
     plugin_runtime: { startupTimeoutMs: 8000, callTimeoutMs: 4000, heartbeatTimeoutMs: 2000, stopTimeoutMs: 800 },
     providers: [{ id: 'synthetic', name: 'Synthetic', protocol: 'openai-compatible', base_url: 'http://127.0.0.1:1/v1', api_key: 'synthetic-unused-model-key' }],
     models: [{ id: 'synthetic-chat', provider: 'synthetic', name: 'Synthetic', model: 'fixture', type: 'chat', enabled: true, context_window: 32000 }],
@@ -280,4 +282,50 @@ export async function installVision(f: Awaited<ReturnType<typeof hostFixture>>) 
     });
   }`);
   await f.load('vision');
+}
+
+/** Exercise the real consumer wiring with a synthetic parent and an entirely in-process network stub. */
+export async function installAddressPolicyFixture(f: Awaited<ReturnType<typeof hostFixture>>) {
+  await f.plugin('surf', `export function apply(ctx) {
+    let allowed = true; const decisions = [];
+    ctx.provide('surf', {
+      status: () => ({ ready: true }), settings: () => ({ timeoutMs: 12000, concurrency: 2, hasProxy: false }),
+      search: () => { throw Error('No platform calls through the generic parent'); },
+      selectAddress(input) { decisions.push(input); return allowed ? input.addresses[1] : null; },
+      policyStats: () => ({ decisions }), setAllowed(value) { allowed = value; }
+    });
+  }`, { console: { groupChildren: true } });
+  await mkdir(join(f.bilibili, 'data'), { recursive: true });
+  await writeFile(join(f.bilibili, 'data/account.json'), JSON.stringify({ schema: 1, revision: 'synthetic-policy-account',
+    account: { cookie: SYNTHETIC_COOKIE, mid: 4321, name: 'Synthetic policy account' } }));
+  await writeFile(join(f.bilibili, 'index.ts'), `
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { applyWithDependencies } from ${JSON.stringify(pathToFileURL(join(root, 'src/index.ts')).href)};
+export async function apply(ctx) {
+  const dns = [], calls = [];
+  ctx.provide('bilibili-network-fixture', { stats: () => ({ dns, calls }) });
+  return applyWithDependencies(ctx, { network: {
+    async lookup(hostname) { dns.push(hostname); return [{ address: '198.18.0.4', family: 4 }, { address: '198.18.0.5', family: 4 }]; },
+    request(url, options, callback) {
+      const call = { url: url.href, servername: options.servername, cookie: options.headers.cookie };
+      options.lookup(url.hostname, {}, (error, address, family) => { if (error) throw error; call.address = address; call.family = family; });
+      calls.push(call);
+      const request = new EventEmitter(); request.destroy = () => request;
+      request.end = () => {
+        queueMicrotask(() => {
+          const response = new PassThrough(); response.statusCode = 200; response.headers = { 'content-type': 'application/json' }; response.complete = true;
+          callback(response);
+          response.end(JSON.stringify({ code: 0, data: { item: [{ goto: 'av', bvid: ${JSON.stringify(VIDEO_ID)}, aid: 12345,
+            title: ${JSON.stringify(RAW_TITLE)}, owner: { mid: 9988, name: 'Synthetic creator' }, duration: 120,
+            pic: 'https://i0.hdslb.com/bfs/archive/synthetic-cover.jpg' }] } }));
+        });
+        return request;
+      };
+      return request;
+    }
+  } });
+}`);
+  await f.app.runtime.action('surf', 'reload');
+  assert.equal(f.app.runtime.records.get('surf/bilibili').status, 'active');
 }

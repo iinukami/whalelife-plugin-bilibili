@@ -13,11 +13,17 @@ import { BiliError, object, safeError } from './errors.ts';
 import { BiliRuntime } from './runtime.ts';
 import { settingsPage } from './page.ts';
 import type { BiliClientContract, Config, QQVideoShareService, SurfService, VisionService } from './types.ts';
-import { createTransport, type Transport } from './transport.ts';
+import { createTransport, type Transport, type TransportDependencies } from './transport.ts';
 import { createProtectedTransport, type TrafficDependencies } from './traffic.ts';
 import { createDeviceStore } from './device-state.ts';
 
-export interface Dependencies { client?: BiliClientContract; transport?: Transport; now?: () => number; trafficTiming?: Pick<TrafficDependencies, 'now' | 'sleep'> }
+export interface Dependencies {
+  client?: BiliClientContract;
+  transport?: Transport;
+  network?: Pick<TransportDependencies, 'lookup' | 'request'>;
+  now?: () => number;
+  trafficTiming?: Pick<TrafficDependencies, 'now' | 'sleep'>;
+}
 export async function apply(ctx: Context) { return applyWithDependencies(ctx); }
 const shape = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const text = { type: 'string' }, page = { type: 'integer', minimum: 1, maximum: 100 };
@@ -25,9 +31,12 @@ const text = { type: 'string' }, page = { type: 'integer', minimum: 1, maximum: 
 export async function applyWithDependencies(ctx: Context, dependencies: Dependencies = {}) {
   let config: Config = structuredClone(defaults), configValid = true;
   try { config = parseConfig(await ctx.config.read()); } catch { configValid = false; }
+  const surf = ctx.get<SurfService>('surf');
   const devices = createDeviceStore({ read: () => ctx.config.read('device-state.json'), save: value => ctx.config.save('device-state.json', value), signal: ctx.signal });
   const client = dependencies.client ?? new BiliClient({ signal: ctx.signal,
-    transport: createProtectedTransport(dependencies.transport ?? createTransport(), {
+    transport: createProtectedTransport(dependencies.transport ?? createTransport({
+      ...dependencies.network, selectAddress: surf.selectAddress,
+    }), {
       read: () => ctx.config.read('traffic-state.json'), save: value => ctx.config.save('traffic-state.json', value), ...dependencies.trafficTiming,
     }), readDevice: scope => devices.read(scope), saveDevice: (scope, buvid) => devices.save(scope, buvid), removeDevice: scope => devices.remove(scope),
     onDiagnostic: event => event.stage === 'comment' ? ctx.logger.info('B 站评论诊断', event) : ctx.logger.warn('B 站请求失败', event) });
@@ -37,7 +46,6 @@ export async function applyWithDependencies(ctx: Context, dependencies: Dependen
   });
   auth.configureRefresh(config.autoRefreshEnabled);
   const owner = new OwnerManager(client, { read: () => ctx.config.read('owner.json'), save: value => ctx.config.save('owner.json', value) }, ctx.signal, () => auth.snapshot(), () => auth.identity());
-  const surf = ctx.get<SurfService>('surf');
   const transient = typeof ctx.tools.registerTransient === 'function';
   const runtime = new BiliRuntime(client, surf, { signal: ctx.signal, transient: transient && configValid, config: () => config, account: () => auth.snapshot(), accountRevision: () => auth.identity(),
     prepareAccount: signal => auth.ensureFresh(signal), owner: () => owner.snapshot(), ownerRevision: () => owner.identity(),
